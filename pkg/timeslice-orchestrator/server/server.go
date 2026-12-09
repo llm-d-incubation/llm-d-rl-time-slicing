@@ -114,7 +114,7 @@ func (s *Server) defaultCheckAcquire(
 	}
 
 	// Check if group is faulted
-	faulted, err := s.isGroupFaulted(ctx, groupID)
+	faulted, err := s.isGroupFaulted(ctx, groupID, jobID, group.Spec().ActiveJob())
 	if err != nil {
 		return nil, status.Errorf(codes.Internal, "failed to check if group is faulted: %v", err), true
 	}
@@ -137,12 +137,21 @@ func (s *Server) defaultCheckAcquire(
 	return nil, nil, false //nolint:nilnil // returning nil, nil is intended when done is false
 }
 
-func (s *Server) isGroupFaulted(ctx context.Context, groupID string) (bool, error) {
+// isGroupFaulted reports whether a FAULTED context blocks the given Acquire:
+// that of the acquiring job itself, or that of the group's active job (the one
+// the controller must restore or keep loaded, and which it will not move past
+// without human intervention). A FAULTED job that is neither is parked, e.g. a
+// job whose final snapshot failed as it finished: the controller already skips
+// it and restores the active job, so it must not fail every later Acquire.
+func (s *Server) isGroupFaulted(ctx context.Context, groupID, jobID, activeJobID string) (bool, error) {
 	jobs, err := s.jobStore.ListByGroup(ctx, groupID)
 	if err != nil {
 		return false, err
 	}
 	for _, job := range jobs {
+		if job.JobID() != jobID && job.JobID() != activeJobID {
+			continue
+		}
 		for _, state := range job.ContextState() {
 			if state == pb.SnapshotAgentJobState_STATE_FAULTED {
 				return true, nil
