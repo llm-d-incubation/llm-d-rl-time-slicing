@@ -27,6 +27,17 @@ type GroupSpec struct {
 	// This can be non-empty when lockingJob is empty as an optimization
 	// when there is no one waiting to be the locking job.
 	activeJob string
+	// lockRequests tracks the Acquire calls in flight per job, so that a cancelled
+	// call only withdraws the job's request when no other call is still waiting on it.
+	lockRequests map[string]*lockRequest
+}
+
+// lockRequest is the state shared by the in-flight Acquire calls of one job.
+type lockRequest struct {
+	calls int
+	// keep is set when the lock must outlive a cancelled call: the job already
+	// held it when the first call started, or a call returned it to its caller.
+	keep bool
 }
 
 // GroupStatus represents the current status of a time-slice group.
@@ -281,6 +292,81 @@ func (s *GroupSpec) RequestLock(jobID string) {
 	}
 
 	s.queue.Enqueue(jobID)
+}
+
+// StartLockRequest requests the lock for jobID like RequestLock, on behalf of one
+// Acquire call. Every call must be ended with FinishLockRequest or CancelLockRequest.
+func (s *GroupSpec) StartLockRequest(jobID string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	req, ok := s.lockRequests[jobID]
+	if !ok {
+		if s.lockRequests == nil {
+			s.lockRequests = make(map[string]*lockRequest)
+		}
+		req = &lockRequest{keep: s.lockingJob == jobID}
+		s.lockRequests[jobID] = req
+	}
+	req.calls++
+
+	if s.lockingJob != jobID {
+		s.queue.Enqueue(jobID)
+	}
+}
+
+// FinishLockRequest ends an Acquire call that returned to its caller.
+// granted reports whether the call handed the lock to the caller. A call that
+// failed for another reason leaves the job's request in place, since its caller
+// is expected to retry.
+func (s *GroupSpec) FinishLockRequest(jobID string, granted bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	req, ok := s.lockRequests[jobID]
+	if !ok {
+		return
+	}
+	if granted {
+		req.keep = true
+	}
+	s.endCall(jobID, req)
+}
+
+// CancelLockRequest ends an Acquire call whose caller stopped waiting. If it was
+// the job's last call in flight, and the lock was neither held before the calls
+// started nor returned by one of them, the job's request is withdrawn: the job
+// leaves the waiting queue, or releases the lock if it was already promoted.
+// Reports whether the lock was released.
+func (s *GroupSpec) CancelLockRequest(ctx context.Context, jobID string) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	req, ok := s.lockRequests[jobID]
+	if !ok {
+		return false, nil
+	}
+	s.endCall(jobID, req)
+	if req.calls > 0 || req.keep {
+		return false, nil
+	}
+
+	if s.lockingJob != jobID {
+		s.queue.Remove(jobID)
+		return false, nil
+	}
+	if err := s.unlock(ctx, jobID); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// endCall assumes s.mu is held.
+func (s *GroupSpec) endCall(jobID string, req *lockRequest) {
+	req.calls--
+	if req.calls <= 0 {
+		delete(s.lockRequests, jobID)
+	}
 }
 
 // SetActiveJob sets the active job.

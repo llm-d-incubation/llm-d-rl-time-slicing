@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"reflect"
+	"slices"
 	"testing"
 	"time"
 
@@ -201,6 +202,168 @@ func TestGroupSpec_RequestLock(t *testing.T) {
 	spec.RequestLock("job-2")
 	if queue.Len() != 1 {
 		t.Errorf("Expected queue len to remain 1, got %d", queue.Len())
+	}
+}
+
+func TestGroupSpec_CancelLockRequest(t *testing.T) {
+	type step struct {
+		// op is one of "start", "promote", "yield", "finish-granted",
+		// "finish-failed" and "cancel".
+		op           string
+		job          string
+		wantReleased bool
+	}
+	tests := []struct {
+		name        string
+		initialLock string
+		steps       []step
+		wantLock    string
+		wantQueue   []string
+	}{
+		{
+			name:        "cancelled waiter leaves the queue and keeps the others in order",
+			initialLock: "holder",
+			steps: []step{
+				{op: "start", job: "job-1"},
+				{op: "start", job: "job-2"},
+				{op: "start", job: "job-3"},
+				{op: "cancel", job: "job-2"},
+			},
+			wantLock:  "holder",
+			wantQueue: []string{"job-1", "job-3"},
+		},
+		{
+			name:        "cancel after promotion releases the lock",
+			initialLock: "holder",
+			steps: []step{
+				{op: "start", job: "job-1"},
+				{op: "yield", job: "holder"},
+				{op: "promote"},
+				{op: "cancel", job: "job-1", wantReleased: true},
+			},
+			wantLock: "",
+		},
+		{
+			name:        "cancel keeps a lock the job held before it asked again",
+			initialLock: "job-1",
+			steps: []step{
+				{op: "start", job: "job-1"},
+				{op: "cancel", job: "job-1"},
+			},
+			wantLock: "job-1",
+		},
+		{
+			name:        "cancel keeps a lock another call already returned",
+			initialLock: "holder",
+			steps: []step{
+				{op: "start", job: "job-1"},
+				{op: "start", job: "job-1"},
+				{op: "yield", job: "holder"},
+				{op: "promote"},
+				{op: "finish-granted", job: "job-1"},
+				{op: "cancel", job: "job-1"},
+			},
+			wantLock: "job-1",
+		},
+		{
+			name:        "request stays queued while another call still waits on it",
+			initialLock: "holder",
+			steps: []step{
+				{op: "start", job: "job-1"},
+				{op: "start", job: "job-1"},
+				{op: "cancel", job: "job-1"},
+			},
+			wantLock:  "holder",
+			wantQueue: []string{"job-1"},
+		},
+		{
+			name:        "last cancelled call withdraws the request",
+			initialLock: "holder",
+			steps: []step{
+				{op: "start", job: "job-1"},
+				{op: "start", job: "job-1"},
+				{op: "cancel", job: "job-1"},
+				{op: "cancel", job: "job-1"},
+			},
+			wantLock: "holder",
+		},
+		{
+			name:        "failed call leaves the request queued for a retry",
+			initialLock: "holder",
+			steps: []step{
+				{op: "start", job: "job-1"},
+				{op: "finish-failed", job: "job-1"},
+			},
+			wantLock:  "holder",
+			wantQueue: []string{"job-1"},
+		},
+		{
+			name:        "cancel without a call in flight is a no-op",
+			initialLock: "job-1",
+			steps: []step{
+				{op: "cancel", job: "job-1"},
+			},
+			wantLock: "job-1",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			lockStore := store.NewMemLockStore()
+			if tc.initialLock != "" {
+				if err := lockStore.Lock(ctx, "group-1", tc.initialLock); err != nil {
+					t.Fatalf("failed to lock: %v", err)
+				}
+			}
+			group, err := store.NewGroup(ctx, "group-1", store.NewGroupLockStoreWrapper(lockStore, "group-1"))
+			if err != nil {
+				t.Fatalf("failed to create group: %v", err)
+			}
+			spec := group.Spec()
+
+			for stepIdx, st := range tc.steps {
+				switch st.op {
+				case "start":
+					spec.StartLockRequest(st.job)
+				case "promote":
+					if _, err := spec.TryPromote(ctx); err != nil {
+						t.Fatalf("step %d: TryPromote() error = %v", stepIdx, err)
+					}
+				case "yield":
+					if err := spec.Yield(ctx, st.job); err != nil {
+						t.Fatalf("step %d: Yield() error = %v", stepIdx, err)
+					}
+				case "finish-granted", "finish-failed":
+					spec.FinishLockRequest(st.job, st.op == "finish-granted")
+				case "cancel":
+					released, err := spec.CancelLockRequest(ctx, st.job)
+					if err != nil {
+						t.Fatalf("step %d: CancelLockRequest() error = %v", stepIdx, err)
+					}
+					if released != st.wantReleased {
+						t.Errorf("step %d: CancelLockRequest() released = %v, want %v", stepIdx, released, st.wantReleased)
+					}
+				default:
+					t.Fatalf("step %d: unknown op %q", stepIdx, st.op)
+				}
+			}
+
+			if got := spec.LockingJob(); got != tc.wantLock {
+				t.Errorf("LockingJob() = %q, want %q", got, tc.wantLock)
+			}
+			if got, err := lockStore.GetLock(ctx, "group-1"); err != nil || got != tc.wantLock {
+				t.Errorf("lock store holder = %q (err %v), want %q", got, err, tc.wantLock)
+			}
+			waiting := spec.GetWaitingJobQueue().List()
+			gotQueue := make([]string, 0, len(waiting))
+			for _, job := range waiting {
+				gotQueue = append(gotQueue, job.JobID)
+			}
+			if !slices.Equal(gotQueue, tc.wantQueue) {
+				t.Errorf("waiting queue = %v, want %v", gotQueue, tc.wantQueue)
+			}
+		})
 	}
 }
 

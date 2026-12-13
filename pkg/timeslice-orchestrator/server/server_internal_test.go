@@ -328,3 +328,110 @@ func TestServer_Acquire_Whitebox(t *testing.T) {
 		})
 	}
 }
+
+// TestServer_Acquire_CancelWithdrawsLockRequest checks that an Acquire whose
+// caller stops waiting does not leave the job queued, or holding a lock its
+// caller believes it never got.
+func TestServer_Acquire_CancelWithdrawsLockRequest(t *testing.T) {
+	tests := []struct {
+		name        string
+		initialLock string
+		// whileWaiting runs once job-1's Acquire is blocked, before it is cancelled.
+		whileWaiting func(t *testing.T, ctx context.Context, g *store.Group)
+		wantLock     string
+		wantQueued   bool
+		wantEnqueues int
+	}{
+		{
+			name:         "waiting job leaves the queue",
+			initialLock:  "job-2",
+			wantLock:     "job-2",
+			wantQueued:   false,
+			wantEnqueues: 1,
+		},
+		{
+			name:        "job promoted while waiting releases the lock",
+			initialLock: "job-2",
+			whileWaiting: func(t *testing.T, ctx context.Context, g *store.Group) {
+				t.Helper()
+				// job-2 yields and the controller promotes job-1, whose context
+				// is not restored yet, so its Acquire keeps waiting.
+				if err := g.Spec().Yield(ctx, "job-2"); err != nil {
+					t.Errorf("Yield() error = %v", err)
+				}
+				if promoted, err := g.Spec().TryPromote(ctx); err != nil || !promoted {
+					t.Errorf("TryPromote() = %v, %v; want true, nil", promoted, err)
+				}
+			},
+			wantLock:   "",
+			wantQueued: false,
+			// One from the lock request, one from the release so the controller
+			// can promote the next waiter.
+			wantEnqueues: 2,
+		},
+		{
+			name:         "lock held before the call is kept",
+			initialLock:  "job-1",
+			wantLock:     "job-1",
+			wantQueued:   false,
+			wantEnqueues: 1,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			lockStore := store.NewMemLockStore()
+			if err := lockStore.Lock(ctx, "group-1", tc.initialLock); err != nil {
+				t.Fatalf("failed to lock: %v", err)
+			}
+			gs := store.NewGroupStore(lockStore)
+			group, _, err := gs.GetOrCreate(ctx, "group-1")
+			if err != nil {
+				t.Fatalf("failed to create group: %v", err)
+			}
+			// job-2's context is still loaded, so job-1's Acquire cannot complete.
+			group.Status().SetLoadedJob("job-2")
+
+			mq := &MockWorkQueue{}
+			srv := NewServer(controller.NewController(nil, nil, mq, nil, nil), gs, store.NewJobStore())
+			srv.acquirePollInterval = time.Millisecond
+
+			acquireCtx, cancel := context.WithCancel(ctx)
+			defer cancel()
+			ticks := 0
+			origCheck := srv.checkAcquire
+			srv.checkAcquire = func(
+				checkCtx context.Context, groupID, jobID string, startTime time.Time,
+			) (*pb.AcquireResponse, error, bool) {
+				resp, err, done := origCheck(checkCtx, groupID, jobID, startTime)
+				ticks++
+				if ticks == 3 && tc.whileWaiting != nil {
+					tc.whileWaiting(t, ctx, group)
+				}
+				if ticks == 6 {
+					cancel()
+				}
+				return resp, err, done
+			}
+
+			_, err = srv.Acquire(acquireCtx, &pb.AcquireRequest{GroupId: "group-1", JobId: "job-1"})
+			if status.Code(err) != codes.Canceled {
+				t.Fatalf("Acquire() error = %v, want code %v", err, codes.Canceled)
+			}
+
+			if got := group.Spec().LockingJob(); got != tc.wantLock {
+				t.Errorf("LockingJob() = %q, want %q", got, tc.wantLock)
+			}
+			if got, err := lockStore.GetLock(ctx, "group-1"); err != nil || got != tc.wantLock {
+				t.Errorf("lock store holder = %q (err %v), want %q", got, err, tc.wantLock)
+			}
+			if got := group.Spec().GetWaitingJobQueue().Exists("job-1"); got != tc.wantQueued {
+				t.Errorf("job-1 queued = %v, want %v", got, tc.wantQueued)
+			}
+			if added := mq.GetAdded(); len(added) != tc.wantEnqueues {
+				t.Errorf("enqueued %v, want %d enqueues of group-1", added, tc.wantEnqueues)
+			}
+		})
+	}
+}
