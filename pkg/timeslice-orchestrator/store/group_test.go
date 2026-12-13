@@ -266,6 +266,38 @@ func TestGroupSpec_CancelLockRequest(t *testing.T) {
 			wantLock: "job-1",
 		},
 		{
+			// A grant returned to one call, then yielded, must not keep a
+			// later grant that no call has returned yet.
+			name:        "retention of a released grant does not keep a later grant",
+			initialLock: "holder",
+			steps: []step{
+				{op: "start", job: "job-1"},
+				{op: "start", job: "job-1"},
+				{op: "yield", job: "holder"},
+				{op: "promote"},
+				{op: "finish-granted", job: "job-1"},
+				{op: "yield", job: "job-1"},
+				{op: "start", job: "job-1"},
+				{op: "cancel", job: "job-1"},
+				{op: "promote"},
+				{op: "cancel", job: "job-1", wantReleased: true},
+			},
+			wantLock: "",
+		},
+		{
+			name:        "a call starting while the job holds the lock keeps it",
+			initialLock: "holder",
+			steps: []step{
+				{op: "start", job: "job-1"},
+				{op: "yield", job: "holder"},
+				{op: "promote"},
+				{op: "start", job: "job-1"},
+				{op: "cancel", job: "job-1"},
+				{op: "cancel", job: "job-1"},
+			},
+			wantLock: "job-1",
+		},
+		{
 			name:        "request stays queued while another call still waits on it",
 			initialLock: "holder",
 			steps: []step{
@@ -364,6 +396,97 @@ func TestGroupSpec_CancelLockRequest(t *testing.T) {
 				t.Errorf("waiting queue = %v, want %v", gotQueue, tc.wantQueue)
 			}
 		})
+	}
+}
+
+// flakyUnlockStore fails Unlock while failUnlock is set.
+type flakyUnlockStore struct {
+	store.GroupLockStore
+	failUnlock bool
+}
+
+func (f *flakyUnlockStore) Unlock(ctx context.Context, jobID string) error {
+	if f.failUnlock {
+		return errors.New("lock store unavailable")
+	}
+	return f.GroupLockStore.Unlock(ctx, jobID)
+}
+
+// If the lock store rejects the unlock of a cancelled call's withdrawal, the
+// withdrawal stays pending and TryPromote finishes it once the store recovers,
+// promoting the next waiter in the same pass.
+func TestGroupSpec_CancelLockRequestRetriesFailedUnlock(t *testing.T) {
+	ctx := context.Background()
+	memStore := store.NewMemLockStore()
+	lockStore := &flakyUnlockStore{GroupLockStore: store.NewGroupLockStoreWrapper(memStore, "group-1")}
+	group, err := store.NewGroup(ctx, "group-1", lockStore)
+	if err != nil {
+		t.Fatalf("failed to create group: %v", err)
+	}
+	spec := group.Spec()
+
+	spec.StartLockRequest("job-1")
+	spec.StartLockRequest("job-2")
+	if _, err := spec.TryPromote(ctx); err != nil {
+		t.Fatalf("TryPromote() error = %v", err)
+	}
+
+	lockStore.failUnlock = true
+	if released, err := spec.CancelLockRequest(ctx, "job-1"); err == nil || released {
+		t.Fatalf("CancelLockRequest() = %v, %v; want an unlock error", released, err)
+	}
+	// A repeated cancel finds no call in flight; the withdrawal must not be lost.
+	if _, err := spec.CancelLockRequest(ctx, "job-1"); err != nil {
+		t.Fatalf("repeated CancelLockRequest() error = %v", err)
+	}
+	if promoted, err := spec.TryPromote(ctx); err == nil || promoted {
+		t.Fatalf("TryPromote() with the store down = %v, %v; want an error", promoted, err)
+	}
+	if got := spec.LockingJob(); got != "job-1" {
+		t.Fatalf("LockingJob() = %q while the store is down, want job-1", got)
+	}
+
+	lockStore.failUnlock = false
+	promoted, err := spec.TryPromote(ctx)
+	if err != nil || !promoted {
+		t.Fatalf("TryPromote() after recovery = %v, %v; want job-2 promoted", promoted, err)
+	}
+	if got := spec.LockingJob(); got != "job-2" {
+		t.Errorf("LockingJob() = %q, want job-2", got)
+	}
+	if got, err := memStore.GetLock(ctx, "group-1"); err != nil || got != "job-2" {
+		t.Errorf("lock store holder = %q (err %v), want job-2", got, err)
+	}
+}
+
+// A new Acquire for the job while its withdrawal is pending gets the lock, so
+// the withdrawal is dropped instead of retried.
+func TestGroupSpec_StartLockRequestDropsPendingWithdrawal(t *testing.T) {
+	ctx := context.Background()
+	lockStore := &flakyUnlockStore{GroupLockStore: store.NewGroupLockStoreWrapper(store.NewMemLockStore(), "group-1")}
+	group, err := store.NewGroup(ctx, "group-1", lockStore)
+	if err != nil {
+		t.Fatalf("failed to create group: %v", err)
+	}
+	spec := group.Spec()
+
+	spec.StartLockRequest("job-1")
+	spec.StartLockRequest("job-2")
+	if _, err := spec.TryPromote(ctx); err != nil {
+		t.Fatalf("TryPromote() error = %v", err)
+	}
+	lockStore.failUnlock = true
+	if _, err := spec.CancelLockRequest(ctx, "job-1"); err == nil {
+		t.Fatal("CancelLockRequest() expected an unlock error")
+	}
+	lockStore.failUnlock = false
+
+	spec.StartLockRequest("job-1")
+	if promoted, err := spec.TryPromote(ctx); err != nil || promoted {
+		t.Fatalf("TryPromote() = %v, %v; want job-1 to keep the lock", promoted, err)
+	}
+	if got := spec.LockingJob(); got != "job-1" {
+		t.Errorf("LockingJob() = %q, want job-1", got)
 	}
 }
 

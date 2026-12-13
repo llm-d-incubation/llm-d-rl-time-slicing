@@ -30,14 +30,22 @@ type GroupSpec struct {
 	// lockRequests tracks the Acquire calls in flight per job, so that a cancelled
 	// call only withdraws the job's request when no other call is still waiting on it.
 	lockRequests map[string]*lockRequest
+	// grant identifies the current lock grant: it is incremented every time a
+	// job takes the lock, so a retention recorded for an earlier grant does not
+	// apply to a later one.
+	grant uint64
+	// withdrawGrant is the grant whose withdrawal by CancelLockRequest failed to
+	// unlock in the lock store; TryPromote retries that unlock. Zero if none.
+	withdrawGrant uint64
 }
 
 // lockRequest is the state shared by the in-flight Acquire calls of one job.
 type lockRequest struct {
 	calls int
-	// keep is set when the lock must outlive a cancelled call: the job already
-	// held it when the first call started, or a call returned it to its caller.
-	keep bool
+	// keepGrant is the grant that must outlive a cancelled call: the job already
+	// held it when a call started, or a call returned it to its caller. Zero if
+	// none. It only applies while that grant is still the current one.
+	keepGrant uint64
 }
 
 // GroupStatus represents the current status of a time-slice group.
@@ -121,6 +129,10 @@ func NewGroup(ctx context.Context, id string, lockStore GroupLockStore) (*Group,
 		}
 		group.spec.lockingJob = lockingJob
 		group.spec.activeJob = lockingJob
+		if lockingJob != "" {
+			// A restored lock is a grant too; grant 0 means none.
+			group.spec.grant = 1
+		}
 	}
 
 	return group, nil
@@ -190,6 +202,8 @@ func (s *GroupSpec) lock(ctx context.Context, jobID string) error {
 	}
 	s.lockingJob = jobID
 	s.activeJob = jobID
+	s.grant++
+	s.withdrawGrant = 0
 	return nil
 }
 
@@ -201,6 +215,7 @@ func (s *GroupSpec) unlock(ctx context.Context, jobID string) error {
 		}
 	}
 	s.lockingJob = ""
+	s.withdrawGrant = 0
 	// Notice we do not clear the active job. This is because
 	// we actually want to leave the context on the machines until
 	// there is a new job that wants to lock the group.
@@ -252,7 +267,15 @@ func (s *GroupSpec) TryPromote(ctx context.Context) (bool, error) {
 	defer s.mu.Unlock()
 
 	if s.lockingJob != "" {
-		return false, nil
+		if s.withdrawGrant == 0 || s.withdrawGrant != s.grant {
+			return false, nil
+		}
+		// A cancelled Acquire's withdrawal could not unlock in the lock store;
+		// retry it so the next waiter is not blocked behind a job whose caller
+		// has gone.
+		if err := s.unlock(ctx, s.lockingJob); err != nil {
+			return false, fmt.Errorf("failed to release the lock of a cancelled acquire: %w", err)
+		}
 	}
 
 	nextJobID, ok := s.queue.Peek()
@@ -305,14 +328,19 @@ func (s *GroupSpec) StartLockRequest(jobID string) {
 		if s.lockRequests == nil {
 			s.lockRequests = make(map[string]*lockRequest)
 		}
-		req = &lockRequest{keep: s.lockingJob == jobID}
+		req = &lockRequest{}
 		s.lockRequests[jobID] = req
 	}
 	req.calls++
 
-	if s.lockingJob != jobID {
-		s.queue.Enqueue(jobID)
+	if s.lockingJob == jobID {
+		// The job holds the lock as this call starts, so the call returns it
+		// to its caller; a pending withdrawal no longer applies.
+		req.keepGrant = s.grant
+		s.withdrawGrant = 0
+		return
 	}
+	s.queue.Enqueue(jobID)
 }
 
 // FinishLockRequest ends an Acquire call that returned to its caller.
@@ -327,8 +355,8 @@ func (s *GroupSpec) FinishLockRequest(jobID string, granted bool) {
 	if !ok {
 		return
 	}
-	if granted {
-		req.keep = true
+	if granted && s.lockingJob == jobID {
+		req.keepGrant = s.grant
 	}
 	s.endCall(jobID, req)
 }
@@ -337,7 +365,9 @@ func (s *GroupSpec) FinishLockRequest(jobID string, granted bool) {
 // the job's last call in flight, and the lock was neither held before the calls
 // started nor returned by one of them, the job's request is withdrawn: the job
 // leaves the waiting queue, or releases the lock if it was already promoted.
-// Reports whether the lock was released.
+// Only the current grant counts: a lock returned to a caller, released, and
+// granted again is withdrawn. If releasing the lock fails, the withdrawal stays
+// pending and TryPromote retries it. Reports whether the lock was released.
 func (s *GroupSpec) CancelLockRequest(ctx context.Context, jobID string) (bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -347,7 +377,7 @@ func (s *GroupSpec) CancelLockRequest(ctx context.Context, jobID string) (bool, 
 		return false, nil
 	}
 	s.endCall(jobID, req)
-	if req.calls > 0 || req.keep {
+	if req.calls > 0 {
 		return false, nil
 	}
 
@@ -355,7 +385,14 @@ func (s *GroupSpec) CancelLockRequest(ctx context.Context, jobID string) (bool, 
 		s.queue.Remove(jobID)
 		return false, nil
 	}
+	if req.keepGrant == s.grant {
+		// The current grant was held before a call started or returned to a
+		// caller. A retention recorded for an earlier grant does not count.
+		return false, nil
+	}
 	if err := s.unlock(ctx, jobID); err != nil {
+		// Leave the withdrawal pending: TryPromote retries the unlock.
+		s.withdrawGrant = s.grant
 		return false, err
 	}
 	return true, nil
