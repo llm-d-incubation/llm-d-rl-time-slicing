@@ -79,7 +79,7 @@ func (s *Server) Acquire(ctx context.Context, req *pb.AcquireRequest) (*pb.Acqui
 	}
 
 	// 2. Request Lock
-	group.Spec().RequestLock(jobID)
+	group.Spec().StartLockRequest(jobID)
 	if s.ctrl != nil {
 		s.ctrl.EnqueueWork(groupID)
 	}
@@ -92,12 +92,40 @@ func (s *Server) Acquire(ctx context.Context, req *pb.AcquireRequest) (*pb.Acqui
 		select {
 		case <-ctx.Done():
 			slog.InfoContext(ctx, "Acquire context cancelled", "error", ctx.Err())
+			s.cancelLockRequest(ctx, group, jobID)
 			return nil, status.FromContextError(ctx.Err()).Err()
 		case <-ticker.C:
 			resp, err, done := s.checkAcquire(ctx, groupID, jobID, startTime)
 			if done {
+				group.Spec().FinishLockRequest(jobID, err == nil)
 				return resp, err
 			}
+		}
+	}
+}
+
+// cancelLockRequestTimeout bounds the lock store update made after the caller of
+// Acquire has gone, since the request context can no longer bound it.
+const cancelLockRequestTimeout = 10 * time.Second
+
+// cancelLockRequest withdraws the lock request of an Acquire call whose caller
+// stopped waiting. Otherwise the job would stay queued, and once promoted would
+// hold the lock while its caller believes the acquire failed, so no other job
+// could get the group until this one yielded.
+func (s *Server) cancelLockRequest(ctx context.Context, group *store.Group, jobID string) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), cancelLockRequestTimeout)
+	defer cancel()
+
+	released, err := group.Spec().CancelLockRequest(ctx, jobID)
+	if err != nil {
+		slog.ErrorContext(ctx, "Failed to release the lock of a cancelled acquire", "error", err)
+		return
+	}
+	if released {
+		slog.InfoContext(ctx, "Released the lock granted to a cancelled acquire")
+		// Let the controller promote the next waiter.
+		if s.ctrl != nil {
+			s.ctrl.EnqueueWork(group.ID())
 		}
 	}
 }
