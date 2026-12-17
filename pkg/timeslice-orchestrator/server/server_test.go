@@ -39,25 +39,101 @@ func TestServer_Acquire(t *testing.T) {
 			expectedCode: codes.NotFound,
 		},
 		{
-			name: "group faulted",
+			name: "group faulted: active job faulted",
 			setupStores: func(t *testing.T, ctx context.Context) (server.GroupStore, server.JobStore) {
 				t.Helper()
 				gs := store.NewGroupStore(store.NewMemLockStore())
-				_, _, err := gs.GetOrCreate(ctx, "group-1")
+				g, _, err := gs.GetOrCreate(ctx, "group-1")
 				if err != nil {
 					t.Fatalf("failed to create group: %v", err)
 				}
-				js := store.NewJobStore()
-				job := store.NewJob("group-1", "job-2")
-				job.UpdateContextState("node-1", pb.SnapshotAgentJobState_STATE_FAULTED)
-				if err := js.Put(ctx, job); err != nil {
-					t.Fatalf("failed to put job: %v", err)
-				}
-				return gs, js
+				g.Spec().SetActiveJob("job-2")
+				return gs, jobStoreWithStates(t, ctx, map[string]pb.SnapshotAgentJobState_State{
+					"job-2": pb.SnapshotAgentJobState_STATE_FAULTED,
+				})
 			},
 			groupID:       "group-1",
 			jobID:         "job-1",
 			expectedCode:  codes.Unavailable,
+			expectEnqueue: true,
+		},
+		{
+			name: "group faulted: acquiring job faulted",
+			setupStores: func(t *testing.T, ctx context.Context) (server.GroupStore, server.JobStore) {
+				t.Helper()
+				gs := store.NewGroupStore(store.NewMemLockStore())
+				g, _, err := gs.GetOrCreate(ctx, "group-1")
+				if err != nil {
+					t.Fatalf("failed to create group: %v", err)
+				}
+				g.Spec().SetActiveJob("job-2")
+				return gs, jobStoreWithStates(t, ctx, map[string]pb.SnapshotAgentJobState_State{
+					"job-1": pb.SnapshotAgentJobState_STATE_FAULTED,
+					"job-2": pb.SnapshotAgentJobState_STATE_RUNNING,
+				})
+			},
+			groupID:       "group-1",
+			jobID:         "job-1",
+			expectedCode:  codes.Unavailable,
+			expectEnqueue: true,
+		},
+		{
+			// #210: job-1 finished and its final snapshot faulted after job-2 was
+			// promoted and restored. job-2 holds the lock and is loaded, so its
+			// Acquire must succeed instead of failing on job-1's FAULTED context.
+			name: "parked faulted job does not block the loaded lock holder",
+			setupStores: func(t *testing.T, ctx context.Context) (server.GroupStore, server.JobStore) {
+				t.Helper()
+				lockStore := store.NewMemLockStore()
+				if err := lockStore.Lock(ctx, "group-1", "job-2"); err != nil {
+					t.Fatalf("failed to lock: %v", err)
+				}
+				gs := store.NewGroupStore(lockStore)
+				g, _, err := gs.GetOrCreate(ctx, "group-1")
+				if err != nil {
+					t.Fatalf("failed to create group: %v", err)
+				}
+				g.Status().SetLoadedJob("job-2")
+				return gs, jobStoreWithStates(t, ctx, map[string]pb.SnapshotAgentJobState_State{
+					"job-1": pb.SnapshotAgentJobState_STATE_FAULTED,
+					"job-2": pb.SnapshotAgentJobState_STATE_RUNNING,
+				})
+			},
+			groupID:       "group-1",
+			jobID:         "job-2",
+			expectedCode:  codes.OK,
+			expectEnqueue: true,
+			verify: func(t *testing.T, resp *pb.AcquireResponse, err error) {
+				t.Helper()
+				if err != nil {
+					t.Fatalf("Unexpected error: %v", err)
+				}
+				if !resp.GetSuccess() {
+					t.Errorf("Expected success to be true")
+				}
+			},
+		},
+		{
+			// A waiter keeps waiting for the controller to promote and restore it
+			// rather than failing on a parked job's FAULTED context.
+			name: "parked faulted job does not fail a waiter",
+			setupStores: func(t *testing.T, ctx context.Context) (server.GroupStore, server.JobStore) {
+				t.Helper()
+				gs := store.NewGroupStore(store.NewMemLockStore())
+				g, _, err := gs.GetOrCreate(ctx, "group-1")
+				if err != nil {
+					t.Fatalf("failed to create group: %v", err)
+				}
+				g.Spec().SetActiveJob("job-3")
+				return gs, jobStoreWithStates(t, ctx, map[string]pb.SnapshotAgentJobState_State{
+					"job-1": pb.SnapshotAgentJobState_STATE_FAULTED,
+					"job-3": pb.SnapshotAgentJobState_STATE_SAVED,
+				})
+			},
+			groupID:       "group-1",
+			jobID:         "job-2",
+			timeout:       100 * time.Millisecond,
+			expectedCode:  codes.DeadlineExceeded,
 			expectEnqueue: true,
 		},
 		{
@@ -673,4 +749,21 @@ func TestServer_GetGroupStatus(t *testing.T) {
 			}
 		})
 	}
+}
+
+// jobStoreWithStates returns a JobStore holding one group-1 job per entry of
+// states, each with that context state on node-1.
+func jobStoreWithStates(
+	t *testing.T, ctx context.Context, states map[string]pb.SnapshotAgentJobState_State,
+) *store.JobStore {
+	t.Helper()
+	js := store.NewJobStore()
+	for jobID, state := range states {
+		job := store.NewJob("group-1", jobID)
+		job.UpdateContextState("node-1", state)
+		if err := js.Put(ctx, job); err != nil {
+			t.Fatalf("failed to put job %s: %v", jobID, err)
+		}
+	}
+	return js
 }
